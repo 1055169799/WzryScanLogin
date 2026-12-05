@@ -27,6 +27,7 @@ from .login import (
 )
 from .store import mask_value, save_account, list_accounts, check_all_accounts
 from .config import get_cfg
+from .migrate import migrate_from_yunzai
 
 PLUGIN_TAG = "[王者扫码]"
 
@@ -39,6 +40,7 @@ SCAN_WARNING = (
 sv_login = SV("王者扫码登录", priority=5, area="ALL")
 sv_status = SV("王者扫码状态", priority=5, area="ALL")
 sv_admin = SV("王者营地CK检查", priority=5, area="ALL", pm=6)
+sv_migrate = SV("王者迁移Yunzai数据", priority=5, area="ALL", pm=6)
 
 
 @dataclass
@@ -456,9 +458,13 @@ async def cmd_help(bot: Bot, ev: Event):
         "王者QQ扫码登录 / 王者qq扫码登录：QQ扫码\n"
         "王者扫码状态：查看当前会话和已保存的 CK\n"
         "王者取消扫码登录：关闭当前二维码\n"
-        "王者检查营地CK：检查账号池中全部 CK 是否有效\n\n"
+        "王者检查营地CK：检查账号池中全部 CK 是否有效\n"
+        "王者预览迁移Yunzai数据：预览能从 Yunzai 迁移多少用户(不写入)\n"
+        "王者迁移Yunzai数据：从 Yunzai 迁移绑定到 WzryUID(管理员)\n\n"
         "登录成功后会自动把 UID 和 CK 写入 WzryUID 的账号池，"
         "并按控制台设置自动绑定 UID。\n"
+        "迁移需在 /app 控制台配置 GloryOfKings-Plugin 文件夹路径；"
+        "也可在插件配置页点「立即迁移用户数据」按钮执行。\n"
         "所有参数都可以在 GsCore 管理控制台 /app 的插件配置里调整。",
     )
 
@@ -511,3 +517,48 @@ async def cmd_check_all(bot: Bot, ev: Event):
         return
     CHECK_JOBS.add(key)
     CHECK_TASKS[key] = asyncio.create_task(_check_worker(bot, key))
+
+
+async def _handle_migrate(bot: Bot, dry_run: bool) -> None:
+    """执行/预览从 Yunzai 迁移用户数据，并把结果回复到聊天。"""
+    mode = "预览" if dry_run else "迁移"
+    await _safe_send(bot, f"开始{mode} Yunzai 用户数据，请稍候…")
+
+    last_report = ""
+
+    async def progress(done: int, total: int, message: str) -> None:
+        nonlocal last_report
+        last_report = f"{done}/{total} {message}"
+
+    try:
+        result = await migrate_from_yunzai(
+            dry_run=dry_run, on_progress=progress
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"{PLUGIN_TAG} {mode}异常：{exc}")
+        await _safe_send(bot, f"{mode}过程出现异常：{exc}")
+        return
+
+    lines = [
+        f"【Yunzai 数据{mode}结果】",
+        result.summary(),
+    ]
+    if result.notes:
+        lines.append(f"提示：{result.notes[0]}")
+        lines.append("请先在 /app 控制台 → 插件 → WzryScanLogin 里配置 GloryOfKings-Plugin 文件夹路径。")
+    if last_report:
+        lines.append(f"最后进度：{last_report}")
+    if dry_run:
+        lines.append("本次为预览，未写入任何数据；全部绑定都会迁移，仅绑定用户走公共 CK。")
+        lines.append("确认后发送「王者迁移Yunzai数据」正式执行。")
+    await _safe_send(bot, "\n".join(lines))
+
+
+@sv_migrate.on_command(("王者预览迁移Yunzai数据", "王者预览迁移用户数据"), block=True)
+async def cmd_migrate_preview(bot: Bot, ev: Event):
+    await _handle_migrate(bot, dry_run=True)
+
+
+@sv_migrate.on_command(("王者迁移Yunzai数据", "王者迁移用户数据"), block=True)
+async def cmd_migrate(bot: Bot, ev: Event):
+    await _handle_migrate(bot, dry_run=False)

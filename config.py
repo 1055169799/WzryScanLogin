@@ -14,6 +14,9 @@ from gsuid_core.utils.plugins_config.models import (
     GsStrConfig,
     GsBoolConfig,
     GsFloatConfig,
+    GsButtonConfig,
+    ButtonState,
+    ButtonStatusField,
 )
 from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
@@ -139,6 +142,72 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
         3,
         max_value=10,
         options=[1, 2, 3, 5, 10],
+    ),
+    # ---------------- 从 Yunzai 迁移 ----------------
+    "divider_migrate": GsDivider(
+        "从 Yunzai 迁移用户数据",
+        "读取 GloryOfKings-Plugin 的绑定/登录数据，复用到 WzryUID，省去重复扫码绑定",
+    ),
+    "migrate_plugin_dir": GsStrConfig(
+        "GloryOfKings-Plugin 文件夹路径",
+        "只需填 Yunzai 的 GloryOfKings-Plugin 文件夹本身"
+        "（例如 .../plugins/GloryOfKings-Plugin），插件会自动读取其 data 目录下"
+        "的 UserData.yaml 和 AuthPool.json。支持 ~ 展开；两个旧版精确路径可留空。",
+        "",
+    ),
+    "migrate_user_data_path": GsStrConfig(
+        "UserData.yaml 路径（兼容旧配置）",
+        "旧版精确路径，一般留空。只有上方文件夹路径留空时才使用；"
+        "两个都填时以文件夹路径为准。",
+        "",
+    ),
+    "migrate_auth_pool_path": GsStrConfig(
+        "AuthPool.json 路径（兼容旧配置）",
+        "旧版精确路径，一般留空。只有上方文件夹路径留空时才使用；"
+        "两个都填时以文件夹路径为准。",
+        "",
+    ),
+    "migrate_bot_id": GsStrConfig(
+        "迁移使用的 bot_id",
+        "gsuid_core 事件里的 bot_id，不是机器人 QQ 号；onebot 适配器通常为 onebot。"
+        "需与扫码登录/WzryUID 查询时使用的 bot_id 一致。",
+        "onebot",
+    ),
+    "migrate_write_ck": GsBoolConfig(
+        "迁移写入CK",
+        "有有效登录态时把 UID + token 写入 WzryUID 数据库；"
+        "仅绑定、未登录过的用户只写绑定，查询时走公共 CK",
+        True,
+    ),
+    "migrate_bind_uid": GsBoolConfig(
+        "迁移绑定UID",
+        "把源数据的 QQ → 当前营地UID 绑定写入 WzryUID 数据库",
+        True,
+    ),
+    "migrate_switch_uid": GsBoolConfig(
+        "迁移切换当前UID",
+        "迁移时把源数据的当前 UID 设为 WzryUID 的默认查询 UID",
+        True,
+    ),
+    "migrate_preview": GsBoolConfig(
+        "迁移先预览",
+        "默认关闭，按钮一次迁移全部账户。开启后只统计不写入，仅在需要核对范围时临时打开。",
+        False,
+    ),
+    "migrate_button": GsButtonConfig(
+        "执行数据迁移",
+        "按上方 GloryOfKings-Plugin 文件夹路径读取并迁移全部绑定，默认直接写入。",
+        data=ButtonState(),
+        endpoint="/api/wzry_scanlogin_migrate",
+        label="立即迁移用户数据",
+        level="primary",
+        confirm="确认按当前配置执行迁移？将迁移全部绑定（仅绑定用户走公共 CK），只读源文件。",
+        status_fields=[
+            ButtonStatusField(key="summary", label="迁移统计"),
+            ButtonStatusField(key="detail", label="当前进度"),
+        ],
+        show_progress=True,
+        poll_ms=800,
     ),
 }
 
