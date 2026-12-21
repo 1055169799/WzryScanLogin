@@ -2,6 +2,7 @@
 
 独立插件，放在 `gsuid_core/plugins/WzryScanLogin`，**不修改 WzryUID 的任何源码文件**，
 WzryUID 更新时不会因为本插件而报错。
+（由于原版WzryUID的更新比较佛系，所以本插件新改动的部分功能可能在原版WzryUID上会有部分不兼容？ 可以选择使用本插件最初的版本最初版本是专为原版WzryUID写的，或者使用我修改过的WzryUID https://github.com/1055169799/WzryUID ）
 
 作用：通过微信 / QQ 扫码登录王者营地，一次性完成三件事：
 1. 把 **UID 绑定**写入 gsuid_core 数据库（`wzrybind`）；
