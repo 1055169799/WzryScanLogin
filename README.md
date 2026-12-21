@@ -56,19 +56,31 @@ WzryUID 新版查询走**营地新版协议**（`encodeParam` 签名 + 响应体
    `https://ssl.kohsocialapp.qq.com:10001/user/login`
 5. 解析返回的 `userId` / `token` / `encodeRes`
 
-### QQ（浏览器 + 协议换票）
+### QQ（纯 HTTP 优先 + 浏览器兜底 + 协议换票）
 
-参考 `GloryOfKings-Plugin/utils/qqLogin.js`。QQ 的授权页要求二维码和轮询在**同一个浏览器会话**里完成，
-所以这里用 Playwright 启动本机 Chrome / Edge：
+参考 `GloryOfKings-Plugin` 的 `qqLoginHttp.js` / `qqLogin.js`。QQ 扫码现在**优先走纯 HTTP**，
+不需要浏览器；只有出码失败时才自动回退到浏览器会话：
 
-1. 打开
-   `https://openmobile.qq.com/oauth2.0/m_authorize?client_id=1105200115&scope=all&redirect_uri=auth://tauth.qq.com/&style=qr&response_type=code`
-2. 从页面里截取二维码：优先**元素截图并转成白底 JPEG**（借鉴参考插件做法），
-   避免 1-bit 灰度 PNG 经机器人中转后返回空图；失败时退回整页截图
-3. 监听页面请求 / 响应，捕获最终回调 `auth://tauth.qq.com/?code=...` 中的 `code`
-4. 用 YSDK 的 `QQCodeLogin` 接口换取 `accessToken` / `openId` / `payToken`
+**优先路径（纯 HTTP，默认）**
+
+1. 用独立的私有 CookieJar 请求授权入口，从 `var src` 里解出 xlogin 登录地址
+2. 取登录页协议版本，再请求 `ssl.ptlogin2.qq.com/ptqrshow` 拿原始二维码 PNG
+3. 校验 PNG 签名与 `qrsig` Cookie，用 Pillow 把 1-bit 灰度图铺到**白底再转 JPEG**，
+   避免机器人中转后返回空图（不新增依赖，Pillow 随 gsuid_core 提供）
+4. 轮询 `ptqrlogin`（`ptqrtoken` 由 `qrsig` 计算），从 `ptuiCB(...)` 里读状态；
+   拿到 code 后跟随 `auth://tauth.qq.com/?code=...` 回调提取 `code`
+5. 全程只请求 QQ 的 HTTPS 域名，防止回调把请求带到外部地址
+
+**兜底路径（浏览器）**
+
+若 HTTP 出码任一步失败（网络、风控、字段变化），自动回退 Playwright 启动 Chrome / Edge，
+沿用旧流程：打开授权页 → 元素截图转白底 JPEG → 监听回调拿 `code`。
+
+两条路径拿到 `code` 后完全共用同一套换票逻辑：
+
+1. 用 YSDK 的 `QQCodeLogin` 接口换取 `accessToken` / `openId` / `payToken`
    （HMAC-SHA256，密钥和签名格式与参考插件一致）
-5. 带上三件套 POST 营地 `/user/login`，拿到同样的 `userId` / `token` / `encodeRes`
+2. 带上三件套 POST 营地 `/user/login`，拿到 `userId` / `token` / `encodeRes`
 
 ### 登录后
 
@@ -93,8 +105,8 @@ WzryUID 新版查询走**营地新版协议**（`encodeParam` 签名 + 响应体
 本插件依赖：
 
 - `aiohttp`、`cryptography`（gsuid_core 已依赖）
-- `playwright`（仅 QQ 扫码需要；gsuid_core 已依赖）
-- 本机安装 Chrome 或 Edge（QQ 扫码用）
+- `Pillow`（QQ 扫码把二维码转白底 JPEG；gsuid_core 已依赖）
+- `playwright` + 本机 Chrome/Edge（仅 QQ 扫码的**兜底路径**需要；HTTP 出码失败时才用）
 - **Node.js**：WzryUID 的新版查询用 Node 做 XXTEA 加解密，`node` 需在 PATH 中
 
 把整个 `WzryScanLogin` 文件夹放到：
@@ -109,8 +121,9 @@ WzryUID 新版查询走**营地新版协议**（`encodeParam` 签名 + 响应体
 [王者扫码] 插件已加载，配置文件：...\data\WzryScanLogin\config.json
 ```
 
-如果 QQ 扫码报浏览器启动失败，可在控制台把「QQ登录浏览器」改成 `chrome` 或 `msedge`；
-也可以先在本机确认浏览器能正常打开。
+QQ 扫码默认纯 HTTP 出码，不需要浏览器；日志出现「QQ 接口出码失败，改用浏览器」说明走了兜底路径。
+若兜底也报浏览器启动失败，可在控制台把「QQ登录浏览器」改成 `chrome` 或 `msedge`，
+或先在本机确认浏览器能正常打开。Pillow 缺失时 HTTP 出码会失败并自动回退浏览器。
 
 ---
 
@@ -153,7 +166,7 @@ WzryUID 新版查询走**营地新版协议**（`encodeParam` 签名 + 响应体
 | 启用QQ扫码 | 开 | 关闭后 QQ 指令不可用 |
 | 允许群聊发起 | 关 | 关闭时只允许私聊 |
 | 二维码有效期 | 180 秒 | 等待扫码 / 确认的最长时间 |
-| 扫码消息撤回 | 90 秒 | 二维码和三条提示语发送后自动撤回；0 表示不撤回 |
+| 扫码消息撤回 | 90 秒 | 二维码及全部提示/结果消息按各自发送时间自动撤回；0 表示不撤回 |
 | 轮询间隔 | 1.5 秒 | 查询扫码状态的间隔 |
 | 同步到共享账号池 | 开 | 把新登录态写入 `data/WzryUID/AuthPool.json`，关掉后 WzryUID 新版查询无法使用本次扫码结果 |
 | 登记为全局账号 | 开 | 账号池写入时标记全局默认（英雄榜等全局接口需要） |
@@ -165,6 +178,8 @@ WzryUID 新版查询走**营地新版协议**（`encodeParam` 签名 + 响应体
 | QQ无头模式 | 开 | 后台运行浏览器 |
 | QQ页面加载超时 | 90 秒 | 打开授权页的最长等待 |
 | 检查并发数 | 3 | 发送「王者检查营地CK」时同时请求数 |
+| 启用账号保活 | 开 | 每小时检查到期表，对标记为全局账号的扫码登录态每天自动续期一次；失败后下一小时重试 |
+| 保活异常提醒 | 开 | 登录态失效或维护失败时写入机器人日志 |
 | **GloryOfKings-Plugin 文件夹路径** | 空 | 只需填插件文件夹，自动读取其 `data/UserData.yaml` 与 `data/AuthPool.json` |
 | UserData.yaml 路径（兼容旧配置） | 空 | 仅当上方文件夹路径留空时才使用 |
 | AuthPool.json 路径（兼容旧配置） | 空 | 仅当上方文件夹路径留空时才使用 |
@@ -182,10 +197,27 @@ WzryUID 新版查询走**营地新版协议**（`encodeParam` 签名 + 响应体
 > 点击后异步执行并回写进度；仅管理员可见、可调用。CK 检查也可用聊天指令
 > 「王者检查营地CK」触发。
 
+### 账号保活（自动续期）
+
+移植自 `GloryOfKings-Plugin` 的 `campKeepAlive` 系列模块，解决扫码登录态过期后必须人工重扫的问题。
+
+- 每小时整点检查一次维护状态；每个**全局扫码账号**每天最多维护一次，失败后下一小时自动重试。
+- 维护流程：刷新平台票据（QQ 走 `/sso/qqrefreshtoken`，微信走老网关）→ 营地 `/sso/applogin` 自动续期 → 写回账号池。票据轮换会立即落盘，再执行续期。
+- 只维护 `isGlobalDefault` 且来源为 QQ / 微信的账号；**App 共存账号和未知来源账号不会被改动**，避免挤掉其他设备。
+- 维护状态保存在 `data/WzryScanLogin/CampKeepAlive.json`，**不含 token / accessToken / refreshToken 等任何凭据**；损坏时自动隔离留证。
+- 若并发扫码改过凭据，旧续期结果会被丢弃，不会覆盖新登录态。
+- 鉴权失效才标记 `authInvalid` 并提示重扫；限流、网络错误只记为稍后重试，不误伤可用账号。
+- 部分旧 QQ 授权不返回新平台票据时，营地续期照样完成，状态记为 `partial`，保留原票据并提醒，不会冒充票据刷新成功。
+
 ### 限时撤回说明
 
-二维码和三条提示语默认在发送后 **90 秒** 自动撤回（可在控制台调整，0 = 关闭）。
-取消或登录失败时会立即撤回，不再等 90 秒。
+扫码过程中发出的**所有消息**默认在各自发送后 **90 秒** 自动撤回（可在控制台调整，0 = 关闭）：
+
+- 第一批：正在生成提示、顶号警告、二维码、扫描提示、有效期提示
+- 「已扫码，请在手机上确认登录。」—— 在扫码后单独计时
+- 「✅ QQ/微信扫码登录成功」结果消息 —— 在登录成功后单独计时
+
+每批消息按自己的发送时间计时，先发的不会拖着后发的。取消或登录失败时会立即撤回全部消息，不再等 90 秒。
 
 撤回依赖 GsCore 的 `wait_recall` 回执和 `excute_delete_message` 下发，
 需要适配器支持：
@@ -290,12 +322,16 @@ WzryScanLogin/
 检查控制台「同步到共享账号池」是否开启；回复消息里会明确说明账号池是否同步成功。
 也可发送「王者扫码状态」查看已保存的登录态。
 
-**QQ 扫码报 `BROWSER_UNAVAILABLE`**
-本机没有可用的 Chrome/Edge，或 Playwright 驱动被安全软件拦截。
+**QQ 扫码日志出现「QQ 接口出码失败，改用浏览器」**
+纯 HTTP 出码被平台风控或页面字段变动挡住了，已自动回退浏览器，不影响使用。
+若两条路径都失败，可改用「王者微信扫码登录」。
+
+**QQ 扫码报 `BROWSER_UNAVAILABLE` / `PLAYWRIGHT_MISSING`**
+HTTP 出码和浏览器兜底都失败：本机没有可用的 Chrome/Edge，或 Playwright 被拦截。
 安装 Chrome/Edge 后在控制台切换「QQ登录浏览器」，仍不行就改用微信扫码。
 
 **QQ 二维码显示为空白 / 图片不显示**
-本插件已改为把二维码转成白底 JPEG 再发送，规避灰度 PNG 经机器人中转变空图的问题。
+无论 HTTP 还是浏览器路径，二维码都会转成白底 JPEG 再发送，规避灰度 PNG 经机器人中转变空图的问题。
 若仍异常，改用「王者微信扫码登录」。
 
 **提示“你没有绑定过UID”**
@@ -311,3 +347,4 @@ WzryScanLogin/
 扫码登录等价于把营地账号的登录态交给 bot。建议使用小号，并只在自己的私聊里扫码。
 本插件不会在日志里记录完整 token，指令回复里的 CK 也会打码。
 账号池 `data/WzryUID/AuthPool.json` 含凭据，已被 `.gitignore` 排除，请勿手动提交到仓库。
+保活状态 `data/WzryScanLogin/CampKeepAlive.json` 只记录维护时间与结果，不含任何凭据。

@@ -1,8 +1,8 @@
 """王者营地 QQ / 微信扫码登录协议实现。
 
 微信：纯 HTTP（SDK Ticket -> 二维码 -> 长轮询 -> code 换营地登录态）。
-QQ  ：二维码由 QQ 授权页自己生成，必须用浏览器保持同一个会话，
-      拦截最后的 ``auth://tauth.qq.com/?code=...`` 回调后再走 YSDK 换票。
+QQ  ：优先纯 HTTP 私有会话出码（借鉴 GloryOfKings-Plugin 的 qqLoginHttp），
+      失败时回退浏览器保持同一会话；拿到 code 后同样走 YSDK 换票。
 
 营地登录成功后返回的数据里：
 - ``userId`` 就是 WzryUID 需要的「营地 UID」（账号池里的 uid）
@@ -21,6 +21,8 @@ import base64
 import random
 import asyncio
 import hashlib
+from io import BytesIO
+from urllib.parse import urlencode, urlparse, urljoin, parse_qs
 from typing import Any, Callable, Optional, Awaitable
 from dataclasses import field, dataclass
 
@@ -49,6 +51,10 @@ QQ_LOGIN_PAGE = (
     "&style=qr&response_type=code"
 )
 QQ_TOKEN_URL = "https://ysdk.qq.com/cmd/QQCodeLogin?"
+# 纯 HTTP 出码路径（私有 CookieJar，仅允许 QQ HTTPS 域名）
+QQ_PT_LOGIN = "https://ssl.ptlogin2.qq.com/"
+QQ_HTTP_TIMEOUT = 15.0
+QQ_QR_LIFETIME = 180.0
 
 # 营地登录表单里的 RSA 公钥（不是签名校验，而是给 specialEncodeParam 做分块加密）
 CAMP_PUBLIC_KEY = (
@@ -129,6 +135,9 @@ class LoginSession:
     qq_context: Any = None
     qq_page: Any = None
     qq_code_future: Optional[asyncio.Future] = None
+    # QQ 纯 HTTP 会话（优先路径），复用同一套 qr_bytes / 换票流程
+    qq_http_client: Any = None
+    qq_http_ctx: Any = None
     closed: bool = False
     # 取消信号：微信长轮询可能挂起十几秒，靠它把等待立刻打断
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -606,7 +615,322 @@ async def _grab_qq_qr(page) -> bytes:
     raise LoginError("QQ 二维码截图失败，请稍后重试", "QQ_QR_FAILED")
 
 
+# ---------------------------------------------------------------------------
+# QQ 纯 HTTP 出码（优先路径，借鉴 GloryOfKings-Plugin 的 qqLoginHttp.js）
+# ---------------------------------------------------------------------------
+
+
+def _qq_https_host(url: str) -> str:
+    """仅允许 QQ 的 HTTPS 域名，防止授权回调把请求带到外部地址。"""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise LoginError("QQ 接口拒绝了非 HTTPS 请求", "INVALID_URL")
+    host = (parsed.hostname or "").lower()
+    if host != "qq.com" and not host.endswith(".qq.com"):
+        raise LoginError("QQ 接口拒绝了非 QQ 域名请求", "INVALID_URL")
+    if parsed.username or parsed.password or parsed.port:
+        raise LoginError("QQ 接口拒绝了异常请求地址", "INVALID_URL")
+    return host
+
+
+async def _qq_http_request(
+    client: aiohttp.ClientSession,
+    url: str,
+    *,
+    referer: str = "",
+    params: Optional[dict] = None,
+) -> tuple[int, Any, bytes]:
+    """单次 QQ 请求：校验域名、带私有 Cookie、禁止自动跟随重定向。"""
+    _qq_https_host(url)
+    if params:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}{urlencode(params)}"
+    headers = {"User-Agent": QR_UA}
+    if referer:
+        headers["Referer"] = referer
+    async with client.get(url, headers=headers, allow_redirects=False) as resp:
+        body = await resp.read()
+        if resp.status not in (200, 301, 302, 303, 307, 308):
+            raise LoginError(f"QQ 上游请求失败（HTTP {resp.status}）", "QQ_HTTP_ERROR")
+        return resp.status, resp.headers, body
+
+
+def _qq_cookie_value(jar: Any, name: str, host: str) -> str:
+    """从私有 CookieJar 中取指定 host 可见的 Cookie 值。"""
+    try:
+        morsel = jar.filter_cookies(f"https://{host}/").get(name)
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(morsel.value) if morsel is not None else ""
+
+
+def _qr_token(qrsig: str) -> int:
+    """ptqrlogin 的 ptqrtoken：对 qrsig 做 imul(33) 累加并取 31 位。"""
+    value = 0
+    for byte in qrsig.encode("utf-8"):
+        value = (value * 33 + byte) & 0x7FFFFFFF
+    return value
+
+
+_PTUI_CB_RE = re.compile(r"^\s*ptuiCB\(([\s\S]*)\);?\s*$")
+_PTUI_FIELDS_RE = re.compile(r"'((?:\\.|[^'\\])*)'")
+
+
+def _parse_ptui_cb(text: str) -> tuple[int, str]:
+    """解析 ptuiCB('code','','redirect',...) 轮询响应。"""
+    match = _PTUI_CB_RE.match(text)
+    if not match:
+        raise LoginError("QQ 轮询响应格式异常", "QQ_RESPONSE")
+    fields = [m.group(1) for m in _PTUI_FIELDS_RE.finditer(match.group(1))]
+    if len(fields) < 3 or not fields[0].isdigit():
+        raise LoginError("QQ 轮询响应字段异常", "QQ_RESPONSE")
+    # 与上游一致：只处理 JSON 转义的反斜杠+斜杠
+    return int(fields[0]), fields[2].replace("\\/", "/")
+
+
+async def _qq_http_auth_code(client: aiohttp.ClientSession, redirect: str) -> str:
+    """跟随授权回调跳转，直到拿到 auth://tauth.qq.com/?code=... 里的 code。"""
+    current = redirect
+    for _ in range(8):
+        if current.startswith("http://auth://"):
+            current = current[len("http://"):]
+        parsed = urlparse(current)
+        if parsed.scheme == "auth" and parsed.hostname == "tauth.qq.com":
+            code = parse_qs(parsed.query).get("code", [None])[0]
+            if not code:
+                raise LoginError("QQ 授权回调缺少 code", "QQ_NO_CODE")
+            return code
+        if parsed.scheme not in ("http", "https"):
+            raise LoginError("QQ 授权回调地址异常", "QQ_CALLBACK")
+        # 统一升级为 HTTPS 再请求，沿用同一私有 CookieJar
+        https_url = parsed._replace(scheme="https").geturl()
+        _qq_https_host(https_url)
+        async with client.get(
+            https_url, headers={"User-Agent": QR_UA}, allow_redirects=False
+        ) as resp:
+            location = resp.headers.get("Location")
+        if not location:
+            raise LoginError("QQ 授权回调缺少跳转地址", "QQ_CALLBACK")
+        current = urljoin(https_url, location)
+    raise LoginError("QQ 授权跳转次数过多", "QQ_CALLBACK")
+
+
+def _png_to_white_jpeg(png: bytes) -> bytes:
+    """把 1-bit 灰度 PNG 铺到白底再转 JPEG，避免中转后空图。"""
+    from PIL import Image
+
+    with Image.open(BytesIO(png)) as image:
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        buffer = BytesIO()
+        background.save(buffer, format="JPEG", quality=100, subsampling=0)
+        return buffer.getvalue()
+
+
+async def _create_qq_http_session(
+    owner_user_id: str,
+    owner_bot_id: str,
+    page_timeout: float,
+) -> LoginSession:
+    """纯 HTTP 完成 QQ 出码；任一环节失败都抛错，由调用方回退浏览器。"""
+    timeout = aiohttp.ClientTimeout(total=QQ_HTTP_TIMEOUT)
+    client = aiohttp.ClientSession(
+        timeout=timeout,
+        cookie_jar=aiohttp.CookieJar(),
+        connector=_ssl_connector(),
+    )
+    try:
+        # 1) 授权入口 -> var src（\xHH 形式） -> xui 登录页
+        _status, _headers, body = await _qq_http_request(client, QQ_LOGIN_PAGE)
+        html = body.decode("utf-8", "replace")
+        src_match = re.search(r'var src = "([^"\r\n]+)"', html)
+        if not src_match:
+            raise LoginError("QQ 授权入口缺少登录地址", "QQ_HTTP_RESPONSE")
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)),
+            src_match.group(1),
+        )
+        referer_parsed = urlparse(decoded)
+        if (
+            referer_parsed.scheme != "https"
+            or referer_parsed.hostname != "xui.ptlogin2.qq.com"
+            or referer_parsed.path != "/cgi-bin/xlogin"
+        ):
+            raise LoginError("QQ 登录地址异常", "QQ_HTTP_RESPONSE")
+        referer = decoded
+        ref_params = {k: v[0] for k, v in parse_qs(referer_parsed.query).items()}
+
+        def _ref_param(name: str) -> str:
+            value = ref_params.get(name, "")
+            if not value:
+                raise LoginError(f"QQ 登录页缺少 {name}", "QQ_HTTP_RESPONSE")
+            return value
+
+        appid = _ref_param("appid")
+        daid = _ref_param("daid")
+        s_url = _ref_param("s_url")
+
+        # 2) xlogin 页拿协议版本号
+        _status, _headers, body = await _qq_http_request(
+            client, referer, referer=QQ_LOGIN_PAGE
+        )
+        page = body.decode("utf-8", "replace")
+        version_match = re.search(
+            r'ptui_pt_version=encodeURIComponent\("([0-9]+)"\)', page
+        )
+        if not version_match:
+            raise LoginError("QQ 登录页缺少协议版本", "QQ_HTTP_RESPONSE")
+        version = version_match.group(1)
+
+        # 3) ptqrshow 取二维码 PNG
+        qr_params = {
+            "s": "8",
+            "e": "0",
+            "type": "0",
+            "appid": appid,
+            "daid": daid,
+            "pt_3rd_aid": QQ_APPID,
+            "u1": s_url,
+            "t": str(int(time.time() * 1000)),
+        }
+        _status, _headers, png = await _qq_http_request(
+            client, f"{QQ_PT_LOGIN}ptqrshow", referer=referer, params=qr_params
+        )
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise LoginError("未取得有效二维码", "QQ_QR_FAILED")
+        qrsig = _qq_cookie_value(client.cookie_jar, "qrsig", "ssl.ptlogin2.qq.com")
+        if not qrsig:
+            raise LoginError("未取得二维码签名", "QQ_QR_FAILED")
+        qr_bytes = _png_to_white_jpeg(png)
+
+        ctx = {
+            "client": client,
+            "referer": referer,
+            "appid": appid,
+            "daid": daid,
+            "s_url": s_url,
+            "version": version,
+            "qrsig": qrsig,
+            "openlogin_data": f"{referer_parsed.query}&pt_flex=1",
+            "expires_at": time.monotonic() + QQ_QR_LIFETIME,
+            "started": False,
+        }
+        logger.info(f"[王者扫码] QQ 二维码已生成（HTTP） owner={owner_user_id}")
+        return LoginSession(
+            platform="qq",
+            owner_user_id=owner_user_id,
+            owner_bot_id=owner_bot_id,
+            qr_bytes=qr_bytes,
+            qq_http_client=client,
+            qq_http_ctx=ctx,
+        )
+    except BaseException:
+        await client.close()
+        raise
+
+
+async def _wait_qq_http(
+    session: LoginSession,
+    timeout: float,
+    poll_interval: float,
+    on_status: Optional[Callable[[str], Awaitable[None]]],
+) -> Account:
+    """HTTP 路径：轮询 ptqrlogin，拿 code 后复用现有换票与营地登录。"""
+    ctx = session.qq_http_ctx or {}
+    client = session.qq_http_client
+    if not ctx or client is None:
+        raise LoginError("QQ 登录会话已失效，请重新发起", "QQ_SESSION_LOST")
+    if ctx["started"]:
+        raise LoginError("同一会话只能等待一次扫码", "QQ_SESSION_USED")
+    ctx["started"] = True
+
+    deadline = min(ctx["expires_at"], time.monotonic() + max(1.0, timeout))
+    scanned = False
+    try:
+        while time.monotonic() < deadline:
+            if session.closed or session.cancel_event.is_set():
+                raise LoginError("登录会话已结束", "QR_CANCELED")
+            qrsig = _qq_cookie_value(
+                client.cookie_jar, "qrsig", "ssl.ptlogin2.qq.com"
+            )
+            if not qrsig:
+                raise LoginError("二维码已过期，请重新扫码", "QR_EXPIRED")
+            poll_params = {
+                "u1": ctx["s_url"],
+                "from_ui": "1",
+                "type": "1",
+                "ptlang": "2052",
+                "ptqrtoken": str(_qr_token(qrsig)),
+                "daid": ctx["daid"],
+                "aid": ctx["appid"],
+                "pt_3rd_aid": QQ_APPID,
+                "pt_openlogin_data": ctx["openlogin_data"],
+                "device": "2",
+                "ptopt": "1",
+                "pt_uistyle": "35",
+                "jsver": ctx["version"],
+                "r": str(int(time.time() * 1000)),
+            }
+            _status, _headers, body = await _qq_http_request(
+                client,
+                f"{QQ_PT_LOGIN}ptqrlogin",
+                referer=ctx["referer"],
+                params=poll_params,
+            )
+            status, redirect = _parse_ptui_cb(body.decode("utf-8", "replace"))
+            if status == 0:
+                code = await _qq_http_auth_code(client, redirect)
+                tokens = await _exchange_qq_code(code)
+                return await _login_camp_by_qq(tokens)
+            if status == 65:
+                raise LoginError(
+                    "二维码已过期，请重新扫码", "QR_TIMEOUT" if scanned else "QR_EXPIRED"
+                )
+            if status == 68:
+                raise LoginError("QQ 授权已取消", "QR_CANCELED")
+            if status not in (66, 67):
+                raise LoginError(f"QQ 拒绝授权（业务码 {status}）", "QQ_REJECTED")
+            if status == 67 and not scanned:
+                scanned = True
+                if on_status is not None:
+                    try:
+                        await on_status("scanned")
+                    except Exception:
+                        pass
+            await asyncio.sleep(min(2.0, max(0.4, poll_interval)))
+        raise LoginError(
+            "二维码已过期，请重新扫码", "QR_TIMEOUT" if scanned else "QR_EXPIRED"
+        )
+    finally:
+        await client.close()
+        session.qq_http_client = None
+
+
 async def create_qq_session(
+    owner_user_id: str,
+    owner_bot_id: str,
+    browser_channel: str = "auto",
+    headless: bool = True,
+    page_timeout: float = 90.0,
+) -> LoginSession:
+    """QQ 扫码：优先纯 HTTP 出码，失败自动回退浏览器会话。"""
+    try:
+        return await _create_qq_http_session(
+            owner_user_id, owner_bot_id, page_timeout
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[王者扫码] QQ 接口出码失败，改用浏览器：{exc}")
+
+    return await _create_qq_browser_session(
+        owner_user_id, owner_bot_id, browser_channel, headless, page_timeout
+    )
+
+
+async def _create_qq_browser_session(
     owner_user_id: str,
     owner_bot_id: str,
     browser_channel: str = "auto",
@@ -757,6 +1081,9 @@ async def _login_camp_by_qq(tokens: dict) -> Account:
     account = _account_from_payload("qq", payload)
     account.raw["accessToken"] = tokens.get("accessToken", "")
     account.raw["refreshToken"] = tokens.get("refreshToken", "")
+    # 保活续期需要这些平台票据，扫码时一并落到账号池
+    account.raw["openId"] = tokens.get("openId", "")
+    account.raw["payToken"] = tokens.get("payToken", "")
     return account
 
 
@@ -766,6 +1093,9 @@ async def _wait_qq(
     poll_interval: float,
     on_status: Optional[Callable[[str], Awaitable[None]]],
 ) -> Account:
+    if session.qq_http_ctx is not None:
+        return await _wait_qq_http(session, timeout, poll_interval, on_status)
+
     page = session.qq_page
     future = session.qq_code_future
     if page is None or future is None:
@@ -873,11 +1203,17 @@ async def wait_for_login(
 
 
 async def close_session(session: LoginSession) -> None:
-    """关闭扫码会话，释放 QQ 浏览器。可重复调用。"""
+    """关闭扫码会话，释放 QQ 浏览器或 HTTP 会话。可重复调用。"""
     if session is None or session.closed:
         return
     session.closed = True
     session.cancel_event.set()
+    if session.qq_http_client is not None:
+        try:
+            await session.qq_http_client.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[王者扫码] 关闭 QQ HTTP 会话失败：{exc}")
+        session.qq_http_client = None
     for name in ("qq_page", "qq_context", "qq_browser"):
         target = getattr(session, name, None)
         if target is None:

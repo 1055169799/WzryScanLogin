@@ -39,7 +39,7 @@ SCAN_WARNING = (
 
 sv_login = SV("王者扫码登录", priority=5, area="ALL")
 sv_status = SV("王者扫码状态", priority=5, area="ALL")
-sv_admin = SV("王者营地CK检查", priority=5, area="ALL", pm=6)
+sv_admin = SV("王者检查营地CK", priority=5, area="ALL", pm=6)
 sv_migrate = SV("王者迁移Yunzai数据", priority=5, area="ALL", pm=6)
 
 
@@ -55,9 +55,12 @@ class LoginJob:
     task: Optional[asyncio.Task] = None
     cancel_requested: bool = False
     cancel_replied: bool = False
-    # 已发送消息的 ID，用于 90 秒限时撤回
+    # 已发送消息的 ID，用于限时撤回
     recall_ids: list[str] = field(default_factory=list)
-    recall_task: Optional[asyncio.Task] = None
+    # 已交给撤回任务处理的 ID，避免同一条被重复调度
+    scheduled_ids: set[str] = field(default_factory=set)
+    # 每批消息各自计时：二维码批次 / 已扫码 / 登录结果
+    recall_tasks: list[asyncio.Task] = field(default_factory=list)
 
     @property
     def elapsed(self) -> float:
@@ -155,11 +158,21 @@ async def _unsend(bot: Bot, ids: list[str]) -> None:
 
 
 def _schedule_recall(bot: Bot, job: LoginJob) -> None:
+    """把尚未纳入撤回任务的新消息按各自发送时间排入定时撤回。
+
+    「已扫码」「扫码成功」这类消息出现得更晚，需要在发出时再次调用本函数，
+    让它们也按 90 秒独立计时，而不是跟二维码一起到点就被撤掉。
+    """
     delay = int(get_cfg("recall_delay") or 0)
-    if delay <= 0 or job.recall_task is not None or not job.recall_ids:
+    if delay <= 0:
         return
-    ids = list(job.recall_ids)
-    job.recall_task = asyncio.create_task(_recall_after(bot, job, ids, delay))
+    pending = [item for item in job.recall_ids if item not in job.scheduled_ids]
+    if not pending:
+        return
+    job.scheduled_ids.update(pending)
+    job.recall_tasks.append(
+        asyncio.create_task(_recall_after(bot, job, pending, delay))
+    )
 
 
 async def _recall_after(bot: Bot, job: LoginJob, ids: list[str], delay: int) -> None:
@@ -170,27 +183,34 @@ async def _recall_after(bot: Bot, job: LoginJob, ids: list[str], delay: int) -> 
     await _unsend(bot, ids)
     recalled = set(ids)
     job.recall_ids = [item for item in job.recall_ids if item not in recalled]
-    job.recall_task = None
+    job.scheduled_ids.difference_update(recalled)
+    current = asyncio.current_task()
+    if current is not None and current in job.recall_tasks:
+        job.recall_tasks.remove(current)
 
 
 async def _recall_now(bot: Bot, job: LoginJob) -> None:
-    """取消/失败时立刻清掉二维码和提示语；已到期的消息不会重复撤回。"""
+    """取消/失败时立刻清掉所有二维码和提示语；已到期的消息不会重复撤回。"""
     if int(get_cfg("recall_delay") or 0) <= 0:
         job.recall_ids.clear()
+        job.scheduled_ids.clear()
         return
-    task = job.recall_task
-    job.recall_task = None
-    if task is not None and not task.done():
-        task.cancel()
+    tasks = list(job.recall_tasks)
+    job.recall_tasks.clear()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
     ids = list(job.recall_ids)
     job.recall_ids.clear()
+    job.scheduled_ids.clear()
     await _unsend(bot, ids)
 
 
 async def _notify_scanned(bot: Bot, job: LoginJob) -> None:
     if job.cancel_requested:
         return
-    await _safe_send(bot, "已扫码，请在手机上确认登录。")
+    if await _send_recallable(bot, job, "已扫码，请在手机上确认登录。"):
+        _schedule_recall(bot, job)
 
 
 def _format_outcome(account, outcome) -> str:
@@ -262,7 +282,8 @@ async def _handle_success(bot: Bot, job: LoginJob, account) -> None:
         sync_pool=bool(get_cfg("sync_auth_pool")),
         pool_global=bool(get_cfg("auth_pool_global")),
     )
-    await _safe_send(bot, _format_outcome(account, outcome))
+    if await _send_recallable(bot, job, _format_outcome(account, outcome)):
+        _schedule_recall(bot, job)
 
 
 async def _login_worker(bot: Bot, job: LoginJob) -> None:

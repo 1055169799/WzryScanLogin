@@ -60,7 +60,7 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "recall_delay": GsIntConfig(
         "扫码消息撤回",
-        "二维码和三条扫码提示语在发送后多少秒自动撤回；0 表示不撤回",
+        "二维码和全部扫码提示（含已扫码、登录成功结果）在各自发送后多少秒自动撤回；0 表示不撤回",
         90,
         max_value=600,
         options=[0, 30, 60, 90, 120, 180, 300],
@@ -111,7 +111,7 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
     # ---------------- QQ ----------------
     "divider_qq": GsDivider(
         "QQ 扫码设置",
-        "QQ 登录需要浏览器完成授权，这里只影响 QQ 方式",
+        "QQ 扫码优先纯 HTTP 出码（无需浏览器）；下列浏览器选项仅在出码失败回退时生效",
     ),
     "qq_browser": GsStrConfig(
         "QQ登录浏览器",
@@ -193,6 +193,21 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
         "迁移先预览",
         "默认关闭，按钮一次迁移全部账户。开启后只统计不写入，仅在需要核对范围时临时打开。",
         False,
+    ),
+    # ---------------- 账号保活 ----------------
+    "divider_keepalive": GsDivider(
+        "账号保活",
+        "每天自动刷新全局扫码账号的登录态，避免过期后必须重新扫码",
+    ),
+    "keepalive_enable": GsBoolConfig(
+        "启用账号保活",
+        "开启后每天自动维护标记为全局账号的扫码登录态；App 共存账号与未知来源账号不会被改动。默认开启",
+        True,
+    ),
+    "keepalive_notify": GsBoolConfig(
+        "保活异常提醒",
+        "登录态失效或维护失败时提醒机器人主人；默认开启",
+        True,
     ),
     "migrate_button": GsButtonConfig(
         "执行数据迁移",
